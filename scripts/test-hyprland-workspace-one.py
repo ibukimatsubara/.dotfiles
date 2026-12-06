@@ -14,8 +14,9 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
-ADDRESSES = {'pomoru': '0x1', 'status': '0x2', 'music': '0x3', 'browser': '0x4'}
-DASHBOARD = ('pomoru', 'browser', 'status', 'music')
+ADDRESSES = {'amux': '0x2', 'browser': '0x4', 'chrome': '0x5',
+             'notion': '0x6', 'orca': '0x7', 'pomoru': '0x1', 'music': '0x3'}
+DASHBOARD = ('amux', 'notion', 'orca', 'browser', 'chrome')
 
 
 class Hyprland:
@@ -54,10 +55,16 @@ class Hyprland:
                     mapped=True, hidden=False, floating=floating,
                     workspace={'id': workspace, 'name': str(workspace)},
                     monitor=0, at=[28, 62], size=[920, 483],
-                    **({'class': 'com.dotfiles.status', 'title': '~/Mibuki/mibuki-status-board'}
-                       if name == 'status' else
+                    **({'class': 'com.mitchellh.ghostty', 'title': 'amux'}
+                       if name == 'amux' else
                        {'class': 'zen', 'title': 'ChatGPT — Zen Browser'}
                        if name == 'browser' else
+                       {'class': 'google-chrome', 'title': 'New Tab - Google Chrome'}
+                       if name == 'chrome' else
+                       {'class': 'google-chrome', 'title': 'Notion Calendar - Google Chrome'}
+                       if name == 'notion' else
+                       {'class': 'orca', 'title': 'Orca'}
+                       if name == 'orca' else
                        {'class': 'com.dotfiles.' + name, 'title': 'Starting...'}))
 
     def name_of(self, address):
@@ -110,10 +117,16 @@ class Hyprland:
                 self.reject_launch = False
                 return 'Failed to start process'
             self.launches.append((self.now, command))
-            if 'mibuki-status-board' in command:
-                name = 'status'
+            if ' -e amux' in command:
+                name = 'amux'
+            elif 'calendar.notion.com' in command:
+                name = 'notion'
+            elif 'ubuntu-app-launch.sh chrome' in command:
+                name = 'chrome'
             elif 'ubuntu-app-launch.sh zen' in command:
                 name = 'browser'
+            elif 'gtk-launch orca-ide' in command:
+                name = 'orca'
             elif 'pomoru' in command:
                 name = 'pomoru'
             else:
@@ -191,10 +204,10 @@ class StartupTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def dashboard(self):
-        return [w for w in self.hypr.windows if w['address'] in ADDRESSES.values()]
+        return [w for w in self.hypr.windows if w['address'] in {ADDRESSES[name] for name in DASHBOARD}]
 
     def assert_ready(self):
-        self.assertEqual(len(self.dashboard()), 4)
+        self.assertEqual(len(self.dashboard()), 5)
         self.assertTrue(all(not w['floating'] and w['workspace']['id'] == 1
                             for w in self.dashboard()))
         self.assertEqual(self.hypr.active_workspace, 3)
@@ -204,23 +217,45 @@ class StartupTests(unittest.TestCase):
         self.hypr.ready_at = 5
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
         self.assertTrue(all(when >= 5 for when, _ in self.hypr.launches))
         self.assertTrue(all('; tile;' in command for _, command in self.hypr.launches))
 
-    def test_cold_login_builds_browser_pomoru_music_status_columns(self):
+    def test_cold_login_recreates_current_two_row_layout(self):
         self.hypr.delay = 2
         m.start()
-        # browser | (pomoru / music) | status, built by splitting pomoru.
-        self.assertEqual(self.hypr.splits, [('pomoru', None, None), ('browser', 'pomoru', 'l'),
-                                            ('status', 'pomoru', 'r'), ('music', 'pomoru', 'd')])
-        self.assertEqual(self.hypr.ratios, {'browser': f'exact {m.BROWSER_RATIO}'})
+        self.assertEqual(self.hypr.splits, [
+            ('amux', None, None), ('orca', 'amux', 'd'),
+            ('notion', 'amux', 'r'), ('browser', 'orca', 'r'),
+            ('chrome', 'browser', 'r')])
+        self.assertEqual(self.hypr.ratios, {'orca': 'exact 0.91', 'amux': 'exact 1.29',
+                                            'browser': 'exact 0.65'})
         self.assert_ready()
 
-    def test_without_prior_focus_the_browser_is_focused(self):
+    def test_without_prior_focus_amux_is_focused(self):
         self.hypr.active_window = None
         m.start()
-        self.assertEqual(self.hypr.active_window, ADDRESSES['browser'])
+        self.assertEqual(self.hypr.active_window, ADDRESSES['amux'])
+
+    def test_chrome_window_elsewhere_is_left_alone(self):
+        other = self.hypr.window('chrome', workspace=5)
+        other['address'] = '0x50'
+        self.hypr.windows.append(other)
+        m.start()
+        self.assertEqual(other['workspace']['id'], 5)
+        chrome = next(command for _, command in self.hypr.launches if 'chrome://newtab/' in command)
+        self.assertIn('chrome --new-window chrome://newtab/', chrome)
+        self.assert_ready()
+
+    def test_notion_calendar_elsewhere_is_left_alone(self):
+        other = self.hypr.window('notion', workspace=5)
+        other['address'] = '0x50'
+        self.hypr.windows.append(other)
+        m.start()
+        self.assertEqual(other['workspace']['id'], 5)
+        self.assertTrue(any('chrome --new-window https://calendar.notion.com' in command
+                            for _, command in self.hypr.launches))
+        self.assert_ready()
 
     def test_zen_window_elsewhere_is_left_alone(self):
         other = self.hypr.window('browser', workspace=5)
@@ -242,12 +277,12 @@ class StartupTests(unittest.TestCase):
         self.hypr.delay = 25
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
         self.assertEqual(self.hypr.ratios, {})
 
     def test_app_that_never_maps_still_restores_focus_and_clears_preselect(self):
-        self.hypr.never = {'music'}
-        with self.assertRaisesRegex(RuntimeError, 'music: not detected'):
+        self.hypr.never = {'orca'}
+        with self.assertRaisesRegex(RuntimeError, 'orca: not detected'):
             m.start()
         self.assertEqual(self.hypr.active_window, '0x999')
         self.assertEqual(self.hypr.active_workspace, 3)
@@ -260,7 +295,7 @@ class StartupTests(unittest.TestCase):
         self.hypr.delay = 2
         m.start()
         self.assertEqual(len([w for w in self.hypr.windows if w['class'] == 'zen']), 2)
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
         self.assertEqual(self.hypr.active_window, '0x999')
 
     def test_restored_session_with_the_page_does_not_add_another_tab(self):
@@ -276,12 +311,11 @@ class StartupTests(unittest.TestCase):
                 command = m.browser_command(['launch', 'zen'], zen_running=False)
             self.assertEqual(command, ['launch', 'zen', m.BROWSER_URL])
 
-    def test_status_board_falls_back_to_a_shell_in_its_directory(self):
+    def test_amux_launches_in_ghostty_instead_of_status_board(self):
         m.start()
-        status = next(command for _, command in self.hypr.launches if 'mibuki-status-board' in command)
-        self.assertTrue(status.endswith(
-            "ghostty --class=com.dotfiles.status -e zsh -c 'cd " + str(m.STATUS_BOARD)
-            + " && ./mibuki-status-board; exec zsh'"))
+        commands = [command for _, command in self.hypr.launches]
+        self.assertTrue(any('ghostty' in c and ' -e amux' in c for c in commands))
+        self.assertFalse(any('mibuki-status-board' in c for c in commands))
 
     def test_mozlz4_decoder_expands_back_references(self):
         # Literals "abc" then a 6-byte match at offset 3.
@@ -320,10 +354,30 @@ class StartupTests(unittest.TestCase):
         self.hypr.delay = 15
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_existing_layout_is_preserved_without_launching(self):
         self.hypr.windows += [self.hypr.window(n) for n in DASHBOARD]
+        original = copy.deepcopy(self.hypr.windows)
+        m.start()
+        self.assertEqual(self.hypr.windows, original)
+        self.assertEqual(self.hypr.launches, [])
+        self.assertFalse(any('focuswindow' in ' '.join(c) for c in self.hypr.commands))
+
+    def test_existing_layout_wins_over_amux_on_another_workspace(self):
+        other = self.hypr.window('amux', workspace=5)
+        other['address'] = '0x50'
+        self.hypr.windows += [other] + [self.hypr.window(n) for n in DASHBOARD]
+        original = copy.deepcopy(self.hypr.windows)
+        m.start()
+        self.assertEqual(self.hypr.windows, original)
+        self.assertEqual(self.hypr.launches, [])
+        self.assertFalse(any('focuswindow' in ' '.join(c) for c in self.hypr.commands))
+
+    def test_existing_layout_wins_over_floating_chrome(self):
+        other = self.hypr.window('chrome', floating=True)
+        other['address'] = '0x50'
+        self.hypr.windows += [other] + [self.hypr.window(n) for n in DASHBOARD]
         original = copy.deepcopy(self.hypr.windows)
         m.start()
         self.assertEqual(self.hypr.windows, original)
@@ -347,39 +401,39 @@ class StartupTests(unittest.TestCase):
         self.hypr.fail_clients = 1
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_lost_exec_reply_does_not_launch_the_same_app_twice(self):
         self.hypr.lose_launch_reply = True
         self.hypr.delay = 2
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_read_failure_after_exec_acceptance_does_not_duplicate_apps(self):
         self.hypr.lose_launch_reply = 'read'
         self.hypr.delay = 2
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_connection_failure_before_exec_acceptance_is_retried(self):
         self.hypr.fail_launch_connection = True
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_rejected_exec_is_retried(self):
         self.hypr.reject_launch = True
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_ipc_failure_after_launch_does_not_duplicate_existing_apps(self):
         self.hypr.fail_after_launch = True
         m.start()
         self.assert_ready()
-        self.assertEqual(len(self.hypr.launches), 4)
+        self.assertEqual(len(self.hypr.launches), 5)
 
     def test_desktop_timeout_does_not_launch_apps(self):
         self.hypr.ready_at = 1000
@@ -399,9 +453,12 @@ class StartupTests(unittest.TestCase):
         self.assert_ready()
 
     def test_identifies_new_app_ids_before_titles_change(self):
-        self.assertEqual(m.identify(self.hypr.window('pomoru')), 'pomoru')
-        self.assertEqual(m.identify(self.hypr.window('music')), 'music')
+        self.assertEqual(m.identify(self.hypr.window('orca')), 'orca')
+        self.assertEqual(m.identify(self.hypr.window('notion')), 'notion')
         self.assertEqual(m.identify(self.hypr.window('browser')), 'browser')
+        self.assertEqual(m.identify(self.hypr.window('amux')), 'amux')
+        self.assertEqual(m.identify({'class': 'com.dotfiles.amux', 'title': 'Starting...'}), 'amux')
+        self.assertEqual(m.identify(self.hypr.window('chrome')), 'chrome')
         self.assertIsNone(m.identify({'class': 'com.mitchellh.ghostty', 'title': 'work'}))
 
 

@@ -39,18 +39,13 @@ def identify(client):
     cls, title = client.get('class', ''), client.get('title', '')
     if cls == 'zen':
         return 'browser'
-    # Keep recognizing windows opened by earlier versions of this helper.
-    if cls in ('com.dotfiles.pomoru', 'dotfiles-pomoru'):
-        return 'pomoru'
-    if cls in ('com.dotfiles.music', 'dotfiles-music'):
-        return 'music'
-    if cls == 'com.dotfiles.status':
-        return 'status'
-    if cls == 'com.mitchellh.ghostty':
-        if title == 'pomoru':
-            return 'pomoru'
-        if title == 'cliamp' or title.endswith(' | cliamp'):
-            return 'music'
+    if cls.startswith(('google-chrome', 'chromium')):
+        # A second Chrome window: the Notion calendar has its own slot.
+        return 'notion' if 'Notion' in title else 'chrome'
+    if cls == 'orca':
+        return 'orca'
+    if cls == 'com.dotfiles.amux' or (cls == 'com.mitchellh.ghostty' and title == 'amux'):
+        return 'amux'
     return None
 
 
@@ -107,17 +102,26 @@ def arrange(windows):
             dispatch('movetoworkspacesilent', f'1,address:{address}')
 
 
-# Dwindle splits the focused tile toward the preselected side. Anchoring each
-# launch on pomoru yields: browser | (pomoru / music) | status.
-ORDER = ('pomoru', 'browser', 'status', 'music')
-SPLITS = {'browser': 'l', 'status': 'r', 'music': 'd'}
-# One third for the browser column; dwindle sizes the first child as ratio / 2.
-BROWSER_RATIO = 0.667
+# Dwindle splits the focused tile toward the preselected side. Each entry is
+# (anchor, direction); launch order follows the table. RATIOS resize the named
+# tile's parent split, and dwindle gives its first child ratio / 2 of the space.
+LAYOUT = {
+    'amux': (None, None),
+    'orca': ('amux', 'd'),
+    'notion': ('amux', 'r'),
+    'browser': ('orca', 'r'),
+    'chrome': ('browser', 'r'),
+}
+ORDER = tuple(LAYOUT)
+# Resize parent splits before the next tile changes which split they belong to.
+RATIOS = {
+    'browser': {'orca': 0.91, 'amux': 1.29},
+    'chrome': {'browser': 0.65},
+}
 # Zen restores its last session on startup, so a cold launch with only the URL
 # adds a tab to the restored window instead of opening a second window.
 BROWSER_URL = 'https://muse.ai/'
 ZEN_CONFIG = Path.home() / '.config/zen'
-STATUS_BOARD = Path.home() / 'Mibuki/mibuki-status-board'
 # Stop waiting for an app that never maps so the remaining tiles still open.
 LAUNCH_WAIT = 20
 
@@ -201,81 +205,93 @@ def browser_command(command, zen_running):
     return [*command, BROWSER_URL]
 
 
+def space_one_tile(client):
+    return client['workspace']['id'] == 1 and not client.get('floating')
+
+
 def scan(baseline, state):
     found = {}
     current = clients()
-    # Release a claimed browser that closed so a replacement can be claimed.
-    if state.get('browser') not in {c['address'] for c in current}:
-        state['browser'] = None
+    claims = state['claimed']
+    alive = {c['address'] for c in current}
+    for name in [name for name, address in claims.items() if address not in alive]:
+        del claims[name]
     for client in current:
         name = identify(client)
         if not name or not client.get('mapped', True):
             continue
-        if name == 'browser':
-            # Reuse a browser already on workspace 1. Otherwise only the first
-            # Zen window opened by this run's launch is the dashboard tile;
-            # other Zen windows stay unclaimed.
+        if name in ('browser', 'chrome', 'notion'):
             if client['address'] in baseline:
                 if client['workspace']['id'] != 1:
                     continue
-            elif state.get('browser') is None and 'browser' in state['launched']:
-                state['browser'] = client['address']
-            elif client['address'] != state.get('browser'):
+            elif name not in claims and name in state['launched']:
+                claims[name] = client['address']
+            elif client['address'] != claims.get(name):
                 continue
-        found.setdefault(name, client)
+        if name not in found or (space_one_tile(client) and not space_one_tile(found[name])):
+            found[name] = client
     return found
 
 
-def finish(existing, state, prior_focus, complete):
-    """Size a freshly built layout, then hand focus back to the user."""
+def size_layout(existing, state):
+    """Set each ratio while the target still has its intended parent split."""
+    if state['late'] or not state['launched']:
+        return
+    for name, ratios in RATIOS.items():
+        preceding = ORDER[:ORDER.index(name)]
+        if (name in state['sized'] or name in state['launched']
+                or not set(preceding) <= set(existing)
+                or not set(existing) <= set(state['launched'])):
+            continue
+        batch = []
+        for target, ratio in ratios.items():
+            batch += [f'dispatch focuswindow address:{existing[target]["address"]}',
+                      f'dispatch splitratio exact {ratio}']
+        ipc_ok(*batch)
+        state['sized'].add(name)
+
+
+def finish(existing, state, prior_focus):
     # Clear a direction left pending by an app that never mapped, so it cannot
     # redirect the next window the user opens.
     batch = ['dispatch layoutmsg preselect x']
-    browser = existing.get('browser', {}).get('address')
-    if complete and browser and not state['late']:
-        batch += [f'dispatch focuswindow address:{browser}',
-                  f'dispatch splitratio exact {BROWSER_RATIO}']
     ours = {c['address'] for c in existing.values()}
     alive = {c['address'] for c in clients()}
     if prior_focus and prior_focus not in ours and prior_focus in alive:
         batch.append(f'dispatch focuswindow address:{prior_focus}')
-    elif browser:
-        batch.append(f'dispatch focuswindow address:{browser}')
+    elif existing.get('amux'):
+        batch.append(f'dispatch focuswindow address:{existing["amux"]["address"]}')
     ipc_ok(*batch)
 
 
 def start():
     wait_for_desktop()
     commands = {
-        'pomoru': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'ghostty',
-                   '--class=com.dotfiles.pomoru', '-e', 'pomoru'],
+        'amux': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'ghostty',
+                 '--class=com.dotfiles.amux', '-e', 'amux'],
+        'orca': ['gtk-launch', 'orca-ide'],
+        'notion': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'chrome',
+                   '--new-window', 'https://calendar.notion.com'],
         'browser': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'zen'],
-        # Fall back to a shell in the board's directory after quitting it.
-        # Ghostty ignores --working-directory for -e commands, so cd first.
-        'status': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'ghostty', '--class=com.dotfiles.status', '-e', 'zsh', '-c',
-                   f'cd {shlex.quote(str(STATUS_BOARD))} && ./mibuki-status-board; exec zsh'],
-        'music': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'ghostty',
-                  '--class=com.dotfiles.music', '-e', str(SCRIPTS / 'music-player.sh')],
+        'chrome': [str(SCRIPTS / 'ubuntu-app-launch.sh'), 'chrome',
+                   '--new-window', 'chrome://newtab/'],
     }
-    state = {'launched': {}, 'late': set(), 'browser': None}
+    state = {'launched': {}, 'late': set(), 'claimed': {}, 'sized': set()}
     existing = {}
-    built = False
     try:
         build(commands, state, existing)
-        built = True
     finally:
         # Focus moved only if something was launched; hand it back even when
         # an app never appeared and the build timed out.
         if state['launched']:
-            restore(state, built)
+            restore(state)
 
 
-def restore(state, built):
-    complete = built and set(state['launched']) == set(ORDER)
+def restore(state):
     for attempt in range(3):
         try:
             existing = scan(state.get('baseline', set()), state)
-            finish(existing, state, state.get('prior_focus'), complete)
+            finish(existing, state, state.get('prior_focus'))
             return
         except IPC_ERRORS as error:
             logging.warning('Restoring focus after startup will retry: %s', error)
@@ -306,6 +322,7 @@ def build(commands, state, existing):
                 logging.info('Space 1 dashboard ready' + ('' if launched else '; preserving current tile layout'))
                 return
             arrange(existing)
+            size_layout(existing, state)
             # Open one app at a time: each tile must split the anchor before
             # the next app maps, or dwindle picks the split target itself.
             # Another window mapping in that gap can still take the split.
@@ -314,9 +331,10 @@ def build(commands, state, existing):
             waiting = any(n not in existing and now - when < LAUNCH_WAIT for n, when in launched.items())
             name = None if waiting else next((n for n in ORDER if n not in existing and n not in launched), None)
             if name is not None:
-                if name != 'pomoru' and 'pomoru' in existing:
-                    ipc_ok(f'dispatch focuswindow address:{existing["pomoru"]["address"]}',
-                           f'dispatch layoutmsg preselect {SPLITS[name]}')
+                anchor, direction = LAYOUT[name]
+                if anchor and anchor in existing:
+                    ipc_ok(f'dispatch focuswindow address:{existing[anchor]["address"]}',
+                           f'dispatch layoutmsg preselect {direction}')
                 # A timeout can lose the reply after exec was accepted. Mark it
                 # pending before dispatch so the next pass waits for the window
                 # instead of starting a duplicate.
