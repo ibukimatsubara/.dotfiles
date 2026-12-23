@@ -15,7 +15,7 @@ alias tk='tmux kill-session -t'
 alias tt='tmux a -t'
 alias tl='tmux ls'
 alias tks='tmux kill-server'
-alias tr='tmux rename-session -t'
+alias trn='tmux rename-session -t'
 alias tw='tmux rename-window'
 alias ts='tmux switch -t'
 

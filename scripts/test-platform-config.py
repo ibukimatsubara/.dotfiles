@@ -143,6 +143,18 @@ class PlatformTests(unittest.TestCase):
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_zsh_config_leaves_tr_as_the_text_filter(self):
+        # A failing run must not reach the user's tmux server and rename a session there.
+        env = dict(self.env, TERM_PROGRAM='', TMUX_TMPDIR=str(self.home))
+        env.pop('TMUX', None)
+        code = ('source ~/.dotfiles/zsh/main.zsh; '
+                'eval \'printf a,b | tr , "\\n"\'; '
+                '(( $+aliases[trn] ))')
+        result = subprocess.run(['zsh', '-f', '-c', code], env=env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.stdout, 'a\nb', result.stderr)
+        self.assertEqual(result.returncode, 0, 'tmux rename shortcut `trn` is missing')
+
     def test_tmux_profiles_load_with_copy_bindings(self):
         # Stub only external hooks; tmux itself parses and runs the real config.
         (self.home / '.dotfiles').unlink()
